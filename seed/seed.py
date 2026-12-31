@@ -1,11 +1,12 @@
 """Seed the showcase: three real submissions, each carrying its own claim."""
 import json
+import os
 import sys
 import time
 import urllib.request
 
-BASE = "http://127.0.0.1:8330"
-SEED = "/opt/data/proofcase/seed"
+BASE = os.environ.get("PC_BASE", "http://127.0.0.1:8330")
+SEED = os.path.join(os.path.dirname(os.path.abspath(__file__)))
 
 
 def post(path, payload):
