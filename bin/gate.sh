@@ -9,6 +9,9 @@ PORT="${PC_PORT:-8330}"
 PY=/opt/data/venv/bin/python
 # canonical origin for robots.txt / llms.txt / sitemap.xml / canonical links
 export PC_PUBLIC_BASE="${PC_PUBLIC_BASE:-https://proofcase.mryoung79.de}"
+# local settings that must not be committed (.env is gitignored): PC_REVIEW,
+# PC_ADMIN_TOKEN, PC_VOTES_PER_NET, PC_RECHECK ...
+if [ -f "$GATE/.env" ]; then set -a; . "$GATE/.env"; set +a; fi
 PIDF=$GATE/run/gate.pid
 WDPID=$GATE/run/watchdog.pid
 LOG=$GATE/cache/gate.log

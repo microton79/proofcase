@@ -298,7 +298,7 @@ async function renderDetail(slug){
     <div class="panel"><h4>Does it work? · visitors vote</h4>
       <div class="kv"><span>works</span><span class="pass">▲ ${l.votes_up||0}</span>
         <span>broken</span><span class="${(l.votes_down||0)>(l.votes_up||0)?'fail':''}">▼ ${l.votes_down||0}</span></div>
-      <div class="hint">Nothing is held back — everything submitted is live. Open the demo, try it, and vote: works or doesn't work. One vote per browser, and 3 down-votes trigger a fresh evidence run.</div>
+      <div class="hint">Open the demo, try it, and vote: works or doesn't work. One vote per browser, three down-votes trigger a fresh evidence run.</div>
     </div>
 
     <div class="actions">
@@ -410,7 +410,12 @@ function renderSubmit(){
     try{
       const r = await api('/api/submit',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(p)});
-      err.className=''; err.innerHTML = `<div class="toast">queued — the gate is running it…</div>`;
+      if(r.status==='review'){
+        showErr('received — this site is in review mode, so nothing is public until it is approved. You get the listing page as soon as that happens.');
+        err.className=''; err.innerHTML = `<div class="toast">waiting for review — not published yet</div>`;
+        return;
+      }
+      err.className=''; err.innerHTML = `<div class="toast">live — the evidence run is going…</div>`;
       location.hash = '#/l/'+r.slug;
     }catch(e){
       const probs = (e.payload&&e.payload.problems)||[e.message];

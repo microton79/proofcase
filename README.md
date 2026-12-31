@@ -82,9 +82,29 @@ python -m gate.server            # http://127.0.0.1:8330
 
 Config via environment: `PC_PORT` (8330), `PC_PUBLIC_BASE` (canonical origin used in
 robots/llms/sitemap/canonical tags), `PC_MAX_LISTINGS` (300), `PC_MAX_DISK_MB` (2048),
-`PC_VOTES_BROKEN` (3). SQLite database at `data/proofcase.db`; artefacts in `artifacts/`,
+`PC_VOTES_BROKEN` (3), `PC_VOTES_PER_NET` (3), `PC_REVIEW` (0), `PC_ADMIN_TOKEN` (unset).
+SQLite database at `data/proofcase.db`; artefacts in `artifacts/`,
 recordings in `evidence/`. `bin/gate.sh` is a health-checked supervisor
 (`start|stop|restart|ensure|watchdog|status`) and `bin/backup.sh` writes one daily DB snapshot.
+
+## Votes and the review switch
+
+There is no gate: submitting publishes immediately and visitors decide. Two knobs keep
+that from being a free-for-all, and both are off unless you turn them on.
+
+**Vote integrity.** The first page load sets a `pc_sid` cookie carrying a server-issued id; that id — not `localStorage` — is the vote identity, so wiping storage
+does not mint a new voter. Votes are additionally capped per *network*: one network may
+add at most `PC_VOTES_PER_NET` distinct voters to one listing (the network is a truncated
+SHA-256 of the client IP, never the IP itself). Voting again with the same id replaces
+your vote, and setting it back to 0 does not consume headroom. Over the cap returns 429.
+
+**Review mode** (`PC_REVIEW=1`, needs `PC_ADMIN_TOKEN`) holds every submission with
+`status=review` and `active=0`: it is invisible to the gallery, `/l/<slug>`, `/llms.txt`,
+`/sitemap.xml`, `/demo/` and the JSON API, and no evidence run is spent on it. `/admin`
+is a shell that fetches `/api/pending` with the token in an `Authorization: Bearer`
+header, so the queue leaks nothing to a visitor. Approving publishes the listing and
+queues its evidence run; rejecting deletes the row and its artefacts. With `PC_REVIEW`
+unset the site behaves exactly as before — submit, live, vote.
 
 ## Code map
 

@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS usage(
 CREATE INDEX IF NOT EXISTS u_slug ON usage(slug, sid);
 CREATE TABLE IF NOT EXISTS votes(
   slug TEXT NOT NULL, sid TEXT NOT NULL, ts REAL, value INTEGER NOT NULL,  -- +1 works, -1 broken
+  net TEXT,                                                               -- hashed network, for caps only
   PRIMARY KEY(slug, sid)
 );
 CREATE INDEX IF NOT EXISTS v_slug ON votes(slug);
@@ -57,6 +58,7 @@ def connect():
 
 MIGRATIONS = {
     "listings": {"last_checked": "REAL", "active": "INTEGER DEFAULT 0"},
+    "votes": {"net": "TEXT"},
 }
 
 
@@ -149,7 +151,9 @@ def count():
         return c.execute("SELECT COUNT(*) n FROM listings").fetchone()["n"]
 
 
-def all_listings():
+def all_listings(include_hidden=False):
+    where = "" if include_hidden else \
+        "WHERE l.status NOT IN ('review','rejected') AND l.active=1 "
     with connect() as c:
         rows = c.execute(
             "SELECT l.*, "
@@ -160,7 +164,7 @@ def all_listings():
             "(SELECT COUNT(*) FROM checks k WHERE k.slug=l.slug) checks, "
             "(SELECT SUM(value=1) FROM votes v WHERE v.slug=l.slug) votes_up, "
             "(SELECT SUM(value=-1) FROM votes v WHERE v.slug=l.slug) votes_down "
-            "FROM listings l ORDER BY COALESCE((SELECT SUM(value) FROM votes v WHERE v.slug=l.slug),0) DESC, "
+            f"FROM listings l {where}ORDER BY COALESCE((SELECT SUM(value) FROM votes v WHERE v.slug=l.slug),0) DESC, "
             "CASE l.status WHEN 'verified' THEN 0 WHEN 'pending' THEN 1 "
             "WHEN 'broken' THEN 2 ELSE 3 END, "
             "l.tier DESC, l.last_verified DESC"
@@ -210,6 +214,19 @@ CHECKS_TO_ACTIVATE = int(os.environ.get("PC_CHECKS", "3"))
 # No activation gate any more: everything submitted is published at once and
 # visitors vote entries down when they don't work.
 VOTES_BROKEN = int(os.environ.get("PC_VOTES_BROKEN", "3"))
+# Anti-stuffing: a single network (household, campus, VPN) can put at most this many
+# distinct votes on one listing. Clearing cookies does not mint new voters.
+VOTES_PER_NET = int(os.environ.get("PC_VOTES_PER_NET", "3"))
+
+HIDDEN_STATUSES = ("review", "rejected")
+
+
+def visible(slug):
+    """False while a listing waits for review or was rejected."""
+    d = get(slug)
+    if not d:
+        return False
+    return (d.get("status") not in HIDDEN_STATUSES) and int(d.get("active") or 0) == 1
 
 
 def add_check(slug, sid):
@@ -223,26 +240,39 @@ def add_check(slug, sid):
     return n, already, 1, 0
 
 
-def add_vote(slug, sid, value):
+def add_vote(slug, sid, value, net=""):
     """One vote per browser per listing; voting again replaces it (0 removes).
-    Returns (up, down, mine, triggered) where triggered means the crowd just
-    declared it broken and a fresh evidence run was due."""
+    A network may only add VOTES_PER_NET distinct voters to one listing, so
+    clearing localStorage/cookies does not buy extra weight.
+    Returns (up, down, mine, triggered, capped)."""
     value = 1 if value > 0 else (-1 if value < 0 else 0)
+    sid = sid[:64]
     with _lock, connect() as c:
+        capped = False
+        if value != 0 and net:
+            already = c.execute("SELECT value FROM votes WHERE slug=? AND sid=?",
+                                (slug, sid)).fetchone()
+            if not already or int(already["value"]) == 0:
+                n = c.execute("SELECT COUNT(DISTINCT sid) n FROM votes "
+                              "WHERE slug=? AND net=? AND value<>0", (slug, net)).fetchone()["n"]
+                if (n or 0) >= VOTES_PER_NET:
+                    capped = True
+                    value = 0
         if value == 0:
-            c.execute("DELETE FROM votes WHERE slug=? AND sid=?", (slug, sid[:64]))
+            c.execute("DELETE FROM votes WHERE slug=? AND sid=?", (slug, sid))
         else:
-            c.execute("INSERT INTO votes(slug,sid,ts,value) VALUES(?,?,?,?) "
-                      "ON CONFLICT(slug,sid) DO UPDATE SET value=excluded.value, ts=excluded.ts",
-                      (slug, sid[:64], time.time(), value))
+            c.execute("INSERT INTO votes(slug,sid,ts,value,net) VALUES(?,?,?,?,?) "
+                      "ON CONFLICT(slug,sid) DO UPDATE SET value=excluded.value, "
+                      "ts=excluded.ts, net=COALESCE(excluded.net, votes.net)",
+                      (slug, sid, time.time(), value, net or None))
         r = c.execute(
             "SELECT SUM(value=1) up, SUM(value=-1) dn FROM votes WHERE slug=?", (slug,)
         ).fetchone()
-        cur = c.execute("SELECT value FROM votes WHERE slug=? AND sid=?", (slug, sid[:64])).fetchone()
+        cur = c.execute("SELECT value FROM votes WHERE slug=? AND sid=?", (slug, sid)).fetchone()
         up, dn = int(r["up"] or 0), int(r["dn"] or 0)
         mine = int(cur["value"]) if cur else 0
         triggered = dn >= VOTES_BROKEN and dn > up
-    return up, dn, mine, triggered
+    return up, dn, mine, triggered, capped
 
 
 def votes(slug):
@@ -278,11 +308,14 @@ def stats():
             "SUM((SELECT COUNT(*) FROM votes v WHERE v.slug=listings.slug AND v.value=-1) >= 3 "
             "    AND (SELECT COALESCE(SUM(v.value),0) FROM votes v WHERE v.slug=listings.slug) < 0) "
             "    downvoted, "
-            "(SELECT AVG(duration_ms) FROM runs) avgms FROM listings"
+            "(SELECT AVG(duration_ms) FROM runs) avgms "
+            "FROM listings WHERE status NOT IN ('review','rejected')"
         ).fetchone()
         runs = c.execute("SELECT COUNT(*) n FROM runs").fetchone()["n"]
         fails = c.execute("SELECT COUNT(*) n FROM runs WHERE ok=0").fetchone()["n"]
-        votes_total = c.execute("SELECT COUNT(*) n FROM votes").fetchone()["n"]
+        votes_total = c.execute(
+            "SELECT COUNT(*) n FROM votes v JOIN listings l ON l.slug=v.slug "
+            "WHERE l.status NOT IN ('review','rejected')").fetchone()["n"]
     return {
         "listings": r["n"] or 0,
         "verified": r["v"] or 0,

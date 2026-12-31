@@ -1,11 +1,14 @@
 """proofcase server: submissions, gate worker, live demo hosting, evidence, UI."""
 import contextlib
+import hashlib
+import html as html_escape
 import json
 import mimetypes
 import os
 import queue
 import random
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -225,6 +228,74 @@ def capacity_ok():
     return True, ""
 
 
+# ---------------------------------------------------------------- identity
+# Moderation switch: off by default (submissions go live immediately). With
+# PC_REVIEW=1 nothing is public until someone approves it on /admin.
+REVIEW = os.environ.get("PC_REVIEW", "0").strip().lower() in ("1", "true", "yes")
+ADMIN_TOKEN = os.environ.get("PC_ADMIN_TOKEN", "").strip()
+COOKIE = "pc_sid"
+
+
+def net_of(ip):
+    """Network key for vote caps. Hashed and truncated: never the raw IP."""
+    return hashlib.sha256(("proofcase:" + (ip or "")).encode()).hexdigest()[:16]
+
+
+def cookie_sid(headers):
+    for part in (headers.get("Cookie") or "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == COOKIE and re.fullmatch(r"[A-Za-z0-9_-]{6,64}", v or ""):
+            return v
+    return ""
+
+
+def new_sid():
+    return secrets.token_hex(9)
+
+
+def admin_ok(given):
+    return bool(ADMIN_TOKEN) and secrets.compare_digest(str(given or ""), ADMIN_TOKEN)
+
+
+def admin_page(base):
+    """Shell only: the queue itself is fetched with the token, so /admin leaks
+    nothing to someone who does not have it."""
+    return """<!doctype html><meta charset=utf-8><meta name=robots content=noindex>
+<title>proofcase review</title>
+<style>body{background:#0b0e13;color:#dbe3ee;font:14px/1.6 ui-monospace,Menlo,monospace;padding:24px}
+a{color:#7cc4ff}h2{margin:0 0 2px}td{border-top:1px solid #23293a;padding:10px;vertical-align:top}
+table{width:100%;border-collapse:collapse;margin-top:14px}button{background:#1a2130;color:#dbe3ee;
+border:1px solid #2d3644;border-radius:6px;padding:6px 10px;cursor:pointer;font:inherit}
+button:hover{background:#232c3d}#t{background:#11151d;color:#dbe3ee;border:1px solid #2d3644;
+border-radius:6px;padding:6px 8px;width:300px;font:inherit}small{color:#8ea0bb}</style>
+<h2>review queue</h2><small>approve publishes the listing and starts its evidence run</small>
+<p>admin token <input id=t type=password autocomplete=off placeholder="PC_ADMIN_TOKEN">
+<button id=go>load queue</button> <span id=msg></span></p>
+<table id=rows></table>
+<script>
+var T=document.getElementById('t'),M=document.getElementById('msg'),R=document.getElementById('rows');
+T.value=sessionStorage.getItem('pc_admin')||'';
+async function load(){ var tok=T.value.trim(); sessionStorage.setItem('pc_admin',tok);
+ var r=await fetch('/api/pending',{headers:{'Authorization':'Bearer '+tok}});
+ if(!r.ok){ M.textContent='\u00d7 '+(r.status===401?'wrong token':r.status); R.innerHTML=''; return; }
+ var ls=await r.json(); M.textContent=ls.length?(''+ls.length+' waiting'):'nothing waiting';
+ if(!ls.length){ R.innerHTML='<tr><td><em>queue empty</em></td></tr>'; return; }
+ R.innerHTML=ls.map(function(l){return '<tr data-slug="'+l.slug+'"><td><b>'+(l.name||l.slug)+
+  '</b><br><small>'+l.slug+' \u00b7 '+(l.author||'anon')+'</small></td><td>'+
+  ((l.blurb||l.claim||'').slice(0,260))+'</td><td><a href="'+location.origin+'/demo/'+l.slug+'/" '+
+  'target=_blank>preview</a><br><button data-act=approve>approve</button> '+
+  '<button data-act=reject>reject</button></td></tr>'}).join(''); }
+document.getElementById('go').onclick=load; if(T.value) load();
+R.onclick=async function(e){ var b=e.target.closest('button[data-act]'); if(!b) return;
+ var slug=b.closest('tr').dataset.slug;
+ var r=await fetch('/api/moderate/'+slug,{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({action:b.dataset.act,token:T.value.trim()})});
+ var j=await r.json().catch(function(){return{}});
+ M.textContent = r.ok? ('\u2192 '+slug+': '+j.status) : ('\u00d7 '+(j.error||r.status));
+ if(r.ok) load(); };
+</script>"""
+
+
 # ---------------------------------------------------------------- http
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -271,6 +342,13 @@ class Handler(BaseHTTPRequestHandler):
         html = html.replace("<!--STATIC_INDEX-->",
                             seo.index_block(base, store.all_listings()), 1)
         return html
+
+    def _sid_headers(self):
+        """Hand the browser a server-issued voter id: the id the per-network cap
+        counts, so clearing localStorage/cookies is not a way to vote twice."""
+        if cookie_sid(self.headers):
+            return {}
+        return {"Set-Cookie": f"{COOKIE}={new_sid()}; Path=/; Max-Age=31536000; SameSite=Lax"}
 
     def _json_body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -352,17 +430,37 @@ class Handler(BaseHTTPRequestHandler):
             if slug.endswith(".html"):
                 slug = slug[:-5]
             d = store.listing_full(slug)
-            if not d:
+            if not d or not store.visible(slug):
                 return self._text("<!doctype html><h1>404</h1><p>unknown listing</p>",
                                   "text/html; charset=utf-8", 404)
             store.bump_view(slug)
-            return self._text(seo.listing_page(d, base), "text/html; charset=utf-8")
+            return self._text(seo.listing_page(d, base), "text/html; charset=utf-8", 200,
+                              extra=self._sid_headers())
         if p in ("/", "/index.html", "/submit"):
-            return self._text(self._index_html(base), "text/html; charset=utf-8")
+            return self._text(self._index_html(base), "text/html; charset=utf-8", 200,
+                              extra=self._sid_headers())
+        if p.rstrip("/") == "/admin":
+            if not ADMIN_TOKEN:
+                return self._text("admin disabled: set PC_ADMIN_TOKEN", "text/plain; charset=utf-8", 404)
+            return self._text(admin_page(base), "text/html; charset=utf-8",
+                              extra={"X-Robots-Tag": "noindex"})
+        if p == "/api/pending":
+            tok = (self.headers.get("Authorization") or "").split()[-1] if self.headers.get("Authorization") else ""
+            if not admin_ok(tok):
+                return self._send(401, {"error": "bad or missing admin token"})
+            q = []
+            for l in store.all_listings(include_hidden=True):
+                if l.get("status") == "review":
+                    d = store.listing_full(l["slug"]) or {}
+                    q.append({"slug": l["slug"], "name": l.get("name"), "author": l.get("author"),
+                              "blurb": l.get("blurb"), "claim": d.get("claim")})
+            return self._send(200, q)
         if p.startswith("/ui/"):
             return self._file(os.path.join(UI_DIR, os.path.basename(p)))
         if p.startswith("/demo/"):
             parts = p[len("/demo/"):].split("/", 1)
+            if "gate=1" not in self.path and not store.visible(parts[0]):
+                return self._send(404, {"error": "artifact not found"})
             return self._demo(parts[0], parts[1] if len(parts) > 1 else "")
         if p.startswith("/evidence/"):
             parts = p[len("/evidence/"):].split("/", 2)
@@ -397,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/api/listing/"):
             slug = p.split("/")[-1]
             d = store.listing_full(slug)
-            if not d:
+            if not d or not store.visible(slug):
                 return self._send(404, {"error": "unknown listing"})
             store.bump_view(slug)
             return self._send(200, d)
@@ -467,6 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                         f, indent=1,
                     )
 
+                status = "review" if REVIEW else "pending"
                 store.upsert({
                     "slug": slug, "name": name,
                     "author": (payload.get("author") or "").strip()[:60],
@@ -477,10 +576,17 @@ class Handler(BaseHTTPRequestHandler):
                     "limits_text": (payload.get("limits") or "").strip()[:400],
                     "kind": kind, "artifact_path": adir, "entry_url": entry,
                     "claim_json": json.dumps(payload["claim"]),
-                    "source_hash": src_hash, "status": "pending",
+                    "source_hash": src_hash, "status": status,
                     "tier": 0, "reason": "", "created_at": time.time(),
-                    "active": 1,
+                    "active": 0 if REVIEW else 1,
                 })
+                if REVIEW:
+                    # Moderation mode: stored, not published, no evidence run yet.
+                    # /admin shows it with the author's blurb; approving publishes
+                    # it and queues the evidence run.
+                    return self._send(202, {"slug": slug, "status": "review",
+                                            "message": "received - waiting for review, "
+                                                       "nothing is public yet"})
                 # No gate: the listing is published right away. The evidence run
                 # starts in the background so it shows up with real numbers, and
                 # visitors vote it down if it doesn't actually work.
@@ -489,6 +595,29 @@ class Handler(BaseHTTPRequestHandler):
                                         "message": "live - evidence run queued, "
                                                    "visitors vote it down if it's broken"})
 
+            if p.startswith("/api/moderate/"):
+                slug = p.split("/")[-1]
+                d = self._json_body()
+                if not admin_ok(d.get("token")):
+                    return self._send(401, {"error": "bad or missing admin token"})
+                rec = store.get(slug)
+                if not rec:
+                    return self._send(404, {"error": "unknown listing"})
+                action = (d.get("action") or "").strip()
+                if action == "approve":
+                    store.upsert({"slug": slug, "status": "pending", "active": 1,
+                                  "reason": ""})
+                    enqueue(slug)
+                    return self._send(200, {"slug": slug, "status": "approved, evidence queued"})
+                if action == "reject":
+                    store.upsert({"slug": slug, "status": "rejected", "active": 0,
+                                  "reason": "rejected in review"})
+                    for root in (ART, EVID):
+                        with contextlib.suppress(Exception):
+                            shutil.rmtree(os.path.join(root, slug))
+                    return self._send(200, {"slug": slug, "status": "rejected and removed"})
+                return self._send(400, {"error": "action must be approve or reject"})
+
             if p.startswith("/api/vote/"):
                 if not rate_ok(ip, "vote"):
                     return self._send(429, {"error": "too many votes from this address"})
@@ -496,13 +625,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not store.get(slug):
                     return self._send(404, {"error": "unknown listing"})
                 d = self._json_body()
-                sid = str(d.get("sid") or "")[:64]
+                # Prefer the id this server handed out as a cookie; the body sid is
+                # only a fallback for clients that block cookies.
+                sid = cookie_sid(self.headers) or str(d.get("sid") or "")[:64].strip()
                 if len(sid) < 6:
                     return self._send(400, {"error": "missing session id"})
                 value = int(d.get("value") or 0)
                 if value not in (-1, 0, 1):
                     return self._send(400, {"error": "value must be 1, -1 or 0"})
-                up, dn, mine, triggered = store.add_vote(slug, sid, value)
+                up, dn, mine, triggered, capped = store.add_vote(
+                    slug, sid, value, net_of(ip))
+                if capped:
+                    return self._send(429, {"error": "too many votes from this network "
+                                                     "for this listing", "up": up, "down": dn})
                 if triggered:
                     enqueue(slug)   # crowd says broken -> get fresh evidence
                 return self._send(200, {"slug": slug, "up": up, "down": dn,
