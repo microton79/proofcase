@@ -72,7 +72,11 @@ def llms(base, listings):
         state = l.get("status") or "pending"
         rows.append(f"- [{l['name']}]({base}/l/{l['slug']}): {ev}, {state}, {votes} — "
                     f"{(l.get('blurb') or '').strip().splitlines()[0][:160]}")
-    rows += ["", "## Notes for machines", "",
+    rows += ["", "## Source", "",
+             "- Code, issues and self-hosting instructions: https://github.com/microton79/proofcase",
+             "- One Python process (stdlib HTTP + sqlite + raw CDP), one single-file front end,",
+             "  no build step and no framework.",
+             "", "## Notes for machines", "",
              "- JSON: `GET /api/listings`, `GET /api/listing/<slug>`, `GET /api/stats`",
              "- Each listing page embeds schema.org JSON-LD with the same facts as the HTML.",
              "- Voting is one vote per browser: `POST /api/vote/<slug>` `{sid, value: 1|-1|0}`.",
@@ -252,7 +256,9 @@ def listing_page(d, base):
                                 "value": len(steps)}]}
     parts.append(f'<script type="application/ld+json">{json.dumps(ld)}</script>')
     parts.append(f"""<footer>proofcase · evidence over claims ·
-<a href="{esc(base)}/">all listings</a> · <a href="{esc(base)}/llms.txt">llms.txt</a></footer>
+<a href="{esc(base)}/">all listings</a> ·
+<a href="{esc(base)}/llms.txt">llms.txt</a> ·
+<a href="https://github.com/microton79/proofcase" rel="noopener">source</a></footer>
 </div>
 <script>
 (function(){{
