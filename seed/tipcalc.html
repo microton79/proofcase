@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tipcalc</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0f12;
+    color:#e9ecf1;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+  .box{background:#16181e;border:1px solid #24262f;border-radius:16px;padding:26px;
+    width:340px;box-shadow:0 24px 60px -30px #000}
+  h1{margin:0 0 20px;font-size:16px;font-weight:600;letter-spacing:-.2px}
+  label{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.8px;
+    color:#7c818f;margin:12px 0 5px}
+  input{width:100%;background:#0f1014;border:1px solid #262833;border-radius:9px;
+    padding:11px 12px;color:#e9ecf1;font:13.5px ui-monospace,monospace;outline:none}
+  input:focus{border-color:#3a3f4f}
+  .opts{display:flex;gap:8px;margin:16px 0}
+  .opts button{flex:1;background:#1b1e26;color:#c3c8d4;border:1px solid #2a2d39;
+    border-radius:9px;padding:9px;font-size:12.5px;cursor:pointer}
+  .opts button:hover{border-color:#3d4256}
+  #eq{width:100%;background:#f0b429;color:#1a1405;border:0;border-radius:9px;padding:13px;
+    font-weight:700;font-size:14px;cursor:pointer;margin-top:6px}
+  #out{margin-top:18px;padding-top:16px;border-top:1px solid #23252e;
+    font:600 26px/1 ui-monospace,monospace;color:#8fe388;min-height:30px}
+  .hint{color:#6b7078;font-size:11.5px;margin-top:20px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>tip calculator</h1>
+  <label>bill</label><input id="bill" placeholder="48" inputmode="decimal">
+  <label>people</label><input id="people" placeholder="2" inputmode="numeric">
+  <div class="opts">
+    <button id="p15">15%</button><button id="p20" data-p="20">20%</button><button id="p25">25%</button>
+  </div>
+  <button id="eq">split it</button>
+  <div id="out">—</div>
+  <div class="hint">renders the per-person total. history strip is a stub.</div>
+</div>
+<script>
+let pct=20;
+document.getElementById('p15').onclick=()=>{pct=15};
+document.getElementById('p20').onclick=()=>{pct=20};
+document.getElementById('p25').onclick=()=>{pct=25};
+document.getElementById('eq').onclick=()=>{
+  const bill=parseFloat(document.getElementById('bill').value)||0;
+  const ppl=Math.max(1,parseInt(document.getElementById('people').value)||1);
+  const total=bill*(1+pct/100);
+  document.getElementById('out').textContent='$'+(total/ppl).toFixed(2)+' each';
+  renderHistory(total);          // <-- history module was never written
+};
+function renderHistory(total){
+  const strip=document.getElementById('history');   // null: element doesn't exist
+  strip.append(total.toFixed(2));
+}
+</script>
+</body>
+</html>
